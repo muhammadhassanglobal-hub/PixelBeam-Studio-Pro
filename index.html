@@ -8738,7 +8738,7 @@ function render3D(x, y, z, t, audio, params) {
   function getOpenAICompatConfig(prov) {
     const map = {
       openai:      { url: 'https://api.openai.com/v1/chat/completions', models: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o'] },
-      openrouter:  { url: 'https://openrouter.ai/api/v1/chat/completions', models: ['openrouter/free', 'google/gemma-3-27b-it:free', 'meta-llama/llama-3.3-70b-instruct:free'], extraHeaders: { 'HTTP-Referer': 'https://pixelbeamstudio.app', 'X-Title': 'Pixel Beam Studio' } },
+      openrouter:  { url: 'https://openrouter.ai/api/v1/chat/completions', models: ['openrouter/free', 'google/gemma-3-27b-it:free', 'qwen/qwen3-coder:free', 'deepseek/deepseek-r1-0528:free'], extraHeaders: { 'HTTP-Referer': 'https://pixelbeamstudio.app', 'X-Title': 'Pixel Beam Studio' } },
       deepseek:    { url: 'https://api.deepseek.com/chat/completions', models: ['deepseek-chat', 'deepseek-reasoner'] },
       xai:         { url: 'https://api.x.ai/v1/chat/completions', models: ['grok-3-mini', 'grok-2-latest'] },
       mistral:     { url: 'https://api.mistral.ai/v1/chat/completions', models: ['mistral-small-latest', 'open-mistral-nemo'] },
@@ -8974,10 +8974,36 @@ function render3D(x, y, z, t, audio, params) {
     }
   }
 
+  async function discoverOpenRouterFreeModels(apiKey) {
+    const fallback = ['openrouter/free', 'google/gemma-3-27b-it:free', 'qwen/qwen3-coder:free', 'deepseek/deepseek-r1-0528:free'];
+    try {
+      const resp = await fetch('https://openrouter.ai/api/v1/models', {
+        headers: { 'Authorization': `Bearer ${sanitizeApiKey(apiKey)}` }
+      });
+      if (!resp.ok) return fallback;
+      const data = await resp.json();
+      const banned = /(embed|whisper|tts|audio|moderation|guard|image-preview|flux)/i;
+      const liveFree = (data.data || [])
+        .map(m => m.id)
+        .filter(id => id && (id === 'openrouter/free' || id.endsWith(':free')) && !banned.test(id));
+      const ordered = ['openrouter/free'];
+      for (const id of liveFree) {
+        if (!ordered.includes(id)) ordered.push(id);
+        if (ordered.length >= 6) break;
+      }
+      return ordered.length ? ordered : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
   async function callOpenAICompatibleWithFallback(endpointUrl, apiKey, modelsList, sysPrompt, userPrompt, extraHeaders = {}) {
     let lastErr = 'No available models';
+    const isOpenRouter = /openrouter\.ai/i.test(endpointUrl);
     for (const model of modelsList) {
-      for (const useJsonFmt of [true, false]) {
+      // On OpenRouter free models, try without strict json_object first so free models don't reject response_format
+      const fmtModes = isOpenRouter ? [false] : [true, false];
+      for (const useJsonFmt of fmtModes) {
         const reqBody = {
           model,
           temperature: 0.7,
@@ -9002,13 +9028,16 @@ function render3D(x, y, z, t, audio, params) {
             return parsed;
           }
           const errTxt = await resp.text();
-          lastErr = `HTTP ${resp.status} (${model}): ${errTxt.slice(0, 200)}`;
+          lastErr = `HTTP ${resp.status} (${model}): ${errTxt.slice(0, 220)}`;
           if (resp.status === 401) throw new Error('Invalid API Key (HTTP 401): ' + errTxt.slice(0, 160));
-          if (useJsonFmt && resp.status === 400 && /response_format|json_object/i.test(errTxt)) continue;
+          if (/data policy|free model publication/i.test(errTxt)) {
+            throw new Error('OpenRouter Privacy Setting OFF hai! https://openrouter.ai/settings/privacy khol kar "Enable free endpoints that may publish prompts" ON karein, phir dubara Test karein.');
+          }
+          if (useJsonFmt && (resp.status === 400 || resp.status === 404 || resp.status === 422)) continue;
           break;
         } catch (err) {
           lastErr = err.message;
-          if (/Invalid API Key/.test(lastErr)) throw err;
+          if (/Invalid API Key|OpenRouter Privacy Setting/.test(lastErr)) throw err;
           break;
         }
       }
@@ -9048,6 +9077,10 @@ Return ONLY valid JSON:
     if (prov === 'groq') {
       const models = await discoverGroqChatModels(apiKey);
       return await callOpenAICompatibleWithFallback('https://api.groq.com/openai/v1/chat/completions', apiKey, models.slice(0, 5), sysPrompt, userPrompt);
+    }
+    if (prov === 'openrouter') {
+      const models = await discoverOpenRouterFreeModels(apiKey);
+      return await callOpenAICompatibleWithFallback('https://openrouter.ai/api/v1/chat/completions', apiKey, models, sysPrompt, userPrompt, { 'HTTP-Referer': 'https://pixelbeamstudio.app', 'X-Title': 'Pixel Beam Studio' });
     }
     if (prov === 'anthropic') {
       const resp = await fetch('https://api.anthropic.com/v1/messages', {
@@ -14087,8 +14120,8 @@ Recent runtime errors: ${studioErrorLog.length ? JSON.stringify(studioErrorLog.s
     try {
       if (prov === 'openrouter') {
         const baseModels = activeImgUrl
-          ? ['google/gemma-3-27b-it:free', 'openrouter/free', 'meta-llama/llama-3.3-70b-instruct:free']
-          : ['openrouter/free', 'google/gemma-4-31b-it:free', 'meta-llama/llama-3.3-70b-instruct:free'];
+          ? ['openrouter/free', 'google/gemma-3-27b-it:free', 'qwen/qwen3-coder:free']
+          : ['openrouter/free', 'google/gemma-3-27b-it:free', 'deepseek/deepseek-r1-0528:free'];
         const ordered = lastFastChatModel && baseModels.includes(lastFastChatModel)
           ? [lastFastChatModel, ...baseModels.filter(m => m !== lastFastChatModel)]
           : baseModels;
